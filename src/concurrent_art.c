@@ -139,7 +139,7 @@ int art_tree_destroy(art_tree *t) {
 extern inline uint64_t art_size(art_tree *t);
 #endif
 
-static art_node** find_child(art_node *n, unsigned char c) {
+static art_node** find_child_locked(const art_node *n, unsigned char c) {
     int i, mask, bitfield;
     union {
         art_node4 *p1;
@@ -150,23 +150,19 @@ static art_node** find_child(art_node *n, unsigned char c) {
     switch (n->type) {
         case NODE4:
             p.p1 = (art_node4*)n;
-            pthread_rwlock_rdlock(&p.p1->n.lock);
             for (i=0 ; i < n->num_children; i++) {
-		/* this cast works around a bug in gcc 5.1 when unrolling loops
-		 * https://gcc.gnu.org/bugzilla/show_bug.cgi?id=59124
-		 */
+                /* this cast works around a bug in gcc 5.1 when unrolling loops
+                 * https://gcc.gnu.org/bugzilla/show_bug.cgi?id=59124
+                 */
                 if (((unsigned char*)p.p1->keys)[i] == c){
-                    pthread_rwlock_unlock(&p.p1->n.lock);
                     return &p.p1->children[i];
                 }
             }
-            pthread_rwlock_unlock(&p.p1->n.lock);
             break;
 
         {
         case NODE16:
             p.p2 = (art_node16*)n;
-            pthread_rwlock_rdlock(&p.p2->n.lock);
             // support non-86 architectures
             #ifdef __i386__
                 // Compare the key to all 16 stored keys
@@ -207,10 +203,8 @@ static art_node** find_child(art_node *n, unsigned char c) {
              * the index.
              */
             if (bitfield){
-                pthread_rwlock_unlock(&p.p2->n.lock);
                 return &p.p2->children[__builtin_ctz(bitfield)];
             }
-                pthread_rwlock_unlock(&p.p2->n.lock);
 
             break;
         }
@@ -219,28 +213,30 @@ static art_node** find_child(art_node *n, unsigned char c) {
             p.p3 = (art_node48*)n;
             i = p.p3->keys[c];
             if (i){
-                pthread_rwlock_unlock(&p.p3->n.lock);
                 return &p.p3->children[i-1];
             }
-            pthread_rwlock_unlock(&p.p3->n.lock);
-
 
             break;
 
         case NODE256:
             p.p4 = (art_node256*)n;
-            pthread_rwlock_rdlock(&p.p4->n.lock);
             if (p.p4->children[c]){
-                pthread_rwlock_unlock(&p.p4->n.lock);
                 return &p.p4->children[c];
             }
-            pthread_rwlock_unlock(&p.p4->n.lock);
             break;
 
         default:
             abort();
     }
     return NULL;
+}
+
+static art_node** find_child(art_node *n, unsigned char c) {
+    art_node **res;
+    pthread_rwlock_rdlock(&n->lock);
+    res = find_child_locked(n, c);
+    pthread_rwlock_unlock(&n->lock);
+    return res;
 }
 
 // Simple inlined if
@@ -284,21 +280,19 @@ static int leaf_matches(const art_leaf *n, const unsigned char *key, int key_len
  * the value pointer is returned.
  */
 void* art_search(const art_tree *t, const unsigned char *key, int key_len) {
-    art_node **child;
     art_node *n = t->root;
     int prefix_len, depth = 0;
-    while (n) {
-        // Might be a leaf
-        if (IS_LEAF(n)) {
-            n = (art_node*)LEAF_RAW(n);
-            // Check if the expanded path matches
-            if (!leaf_matches((art_leaf*)n, key, key_len, depth)) {
-                return ((art_leaf*)n)->value;
-            }
-            return NULL;
-        }
-        pthread_rwlock_rdlock(&n->lock);
 
+    if (!n) return NULL;
+
+    // Handle the special case where the root is a leaf
+    if (IS_LEAF(n)) {
+        art_leaf *l = LEAF_RAW(n);
+        return leaf_matches(l, key, key_len, depth) ? NULL : l->value;
+    }
+
+    pthread_rwlock_rdlock(&n->lock);
+    while (n) {
         // Bail if the prefix does not match
         if (n->partial_len) {
             prefix_len = check_prefix(n, key, key_len, depth);
@@ -310,12 +304,27 @@ void* art_search(const art_tree *t, const unsigned char *key, int key_len) {
             depth = depth + n->partial_len;
         }
 
-        // Recursively search
+        // Recursively search while holding the current node's lock
+        art_node **child = find_child_locked(n, key[depth]);
+        if (!child) {
+            pthread_rwlock_unlock(&n->lock);
+            return NULL;
+        }
+
+        art_node *next = *child;
+        if (IS_LEAF(next)) {
+            art_leaf *l = LEAF_RAW(next);
+            int match = leaf_matches(l, key, key_len, depth+1);
+            pthread_rwlock_unlock(&n->lock);
+            return match ? NULL : l->value;
+        }
+
+        pthread_rwlock_rdlock(&next->lock);
         pthread_rwlock_unlock(&n->lock);
-        child = find_child(n, key[depth]);
-        n = (child) ? *child : NULL;
+        n = next;
         depth++;
     }
+
     return NULL;
 }
 
@@ -1026,6 +1035,7 @@ int art_iter_prefix(art_tree *t, const unsigned char *key, int key_len, art_call
 
         // Bail if the prefix does not match
         if (n->partial_len) {
+            pthread_rwlock_rdlock(&n->lock);
             prefix_len = prefix_mismatch(n, key, key_len, depth);
 
             // Guard if the mis-match is longer than the MAX_PREFIX_LEN
@@ -1035,15 +1045,18 @@ int art_iter_prefix(art_tree *t, const unsigned char *key, int key_len, art_call
 
             // If there is no match, search is terminated
             if (!prefix_len) {
+                pthread_rwlock_unlock(&n->lock);
                 return 0;
 
             // If we've matched the prefix, iterate on this node
             } else if (depth + prefix_len == key_len) {
+                pthread_rwlock_unlock(&n->lock);
                 return recursive_iter(n, cb, data);
             }
 
             // if there is a full match, go deeper
             depth = depth + n->partial_len;
+            pthread_rwlock_unlock(&n->lock);
         }
 
         // Recursively search
